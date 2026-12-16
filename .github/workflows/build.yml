@@ -120,6 +120,7 @@ jobs:
           import org.json.JSONArray
           import java.net.HttpURLConnection
           import java.net.URL
+          import java.net.URLEncoder
 
           data class Game(
               val name: String,
@@ -129,35 +130,33 @@ jobs:
               val size: Long
           )
 
-          /** Читає список APK з папки games у GitHub-репозиторії. */
+          /** Читає games.json з репозиторію (його створює GitHub Actions) — без обмежень GitHub API. */
           object Catalog {
+              private fun raw(path: String) =
+                  "https://raw.githubusercontent.com/${BuildConfig.GAME_REPO}/main/$path"
+
               fun fetch(): List<Game> {
-                  val api = "https://api.github.com/repos/${BuildConfig.GAME_REPO}/contents/games"
-                  val c = URL(api).openConnection() as HttpURLConnection
-                  c.setRequestProperty("Accept", "application/vnd.github+json")
+                  val c = URL(raw("games.json") + "?t=" + System.currentTimeMillis())
+                      .openConnection() as HttpURLConnection
                   c.connectTimeout = 15000
                   c.readTimeout = 15000
+                  c.useCaches = false
                   try {
                       if (c.responseCode == 404) return emptyList()
                       if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode}")
-                      val text = c.inputStream.bufferedReader().readText()
-                      val arr = JSONArray(text)
+                      val arr = JSONArray(c.inputStream.bufferedReader().readText())
                       val out = ArrayList<Game>()
                       for (i in 0 until arr.length()) {
                           val o = arr.getJSONObject(i)
-                          val file = o.getString("name")
-                          if (!file.endsWith(".apk", ignoreCase = true) &&
-                              !file.endsWith(".zip", ignoreCase = true)
-                          ) continue
-                          val url = o.optString("download_url", "")
-                          if (url.isEmpty()) continue
+                          val file = o.getString("file")
+                          val enc = URLEncoder.encode(file, "UTF-8").replace("+", "%20")
                           out.add(
                               Game(
                                   name = file.substringBeforeLast('.').replace('_', ' ')
                                       .replace(Regex("\\s*\\(\\d+\\)$"), "").trim(),
                                   file = file,
                                   sha = o.getString("sha"),
-                                  url = url,
+                                  url = raw("games/$enc"),
                                   size = o.optLong("size", 0L)
                               )
                           )
