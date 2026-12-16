@@ -1,0 +1,37 @@
+name: Update games list
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'games/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build games.json
+        run: |
+          python3 - <<'PY'
+          import os, json, hashlib
+          items = []
+          for f in sorted(os.listdir('games')):
+              if f.lower().endswith(('.apk', '.zip')):
+                  p = os.path.join('games', f)
+                  h = hashlib.sha1(open(p, 'rb').read()).hexdigest()
+                  items.append({'file': f, 'sha': h, 'size': os.path.getsize(p)})
+          json.dump(items, open('games.json', 'w'), ensure_ascii=False, indent=1)
+          PY
+
+      - name: Commit list
+        run: |
+          git config user.name "claude-store-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add games.json
+          git diff --cached --quiet || (git commit -m "Update games list" && git push)
