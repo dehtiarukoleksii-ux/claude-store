@@ -146,12 +146,15 @@ jobs:
                       for (i in 0 until arr.length()) {
                           val o = arr.getJSONObject(i)
                           val file = o.getString("name")
-                          if (!file.endsWith(".apk", ignoreCase = true)) continue
+                          if (!file.endsWith(".apk", ignoreCase = true) &&
+                              !file.endsWith(".zip", ignoreCase = true)
+                          ) continue
                           val url = o.optString("download_url", "")
                           if (url.isEmpty()) continue
                           out.add(
                               Game(
-                                  name = file.substringBeforeLast('.').replace('_', ' '),
+                                  name = file.substringBeforeLast('.').replace('_', ' ')
+                                      .replace(Regex("\\s*\\(\\d+\\)$"), "").trim(),
                                   file = file,
                                   sha = o.getString("sha"),
                                   url = url,
@@ -371,7 +374,7 @@ jobs:
                               render()
                           }
                       } catch (e: Exception) {
-                          ui.post { status.text = "Не вдалося завантажити список. Перевірте інтернет." }
+                          ui.post { status.text = "Не вдалося завантажити список: ${e.message}" }
                       }
                   }
               }
@@ -577,7 +580,24 @@ jobs:
                       c.disconnect()
                   }
                   out.delete()
-                  if (!tmp.renameTo(out)) throw RuntimeException("Не вдалося зберегти файл")
+                  if (g.file.endsWith(".zip", ignoreCase = true)) {
+                      // у zip шукаємо перший .apk і розпаковуємо його
+                      var found = false
+                      java.util.zip.ZipInputStream(tmp.inputStream().buffered()).use { zin ->
+                          while (true) {
+                              val e = zin.nextEntry ?: break
+                              if (!e.isDirectory && e.name.endsWith(".apk", ignoreCase = true)) {
+                                  out.outputStream().use { zin.copyTo(it) }
+                                  found = true
+                                  break
+                              }
+                          }
+                      }
+                      tmp.delete()
+                      if (!found) throw RuntimeException("У zip немає .apk файлу")
+                  } else if (!tmp.renameTo(out)) {
+                      throw RuntimeException("Не вдалося зберегти файл")
+                  }
                   val pkg = ctx.packageManager.getPackageArchiveInfo(out.absolutePath, 0)?.packageName
                   if (pkg != null) prefs(ctx).edit().putString("pkg:${g.file}", pkg).apply()
                   return out
