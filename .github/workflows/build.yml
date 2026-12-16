@@ -231,3 +231,532 @@ jobs:
               }
           }
           CSEOF
+          mkdir -p ClaudeStore/app/src/main/java/com/claudestore
+          cat > ClaudeStore/app/src/main/java/com/claudestore/MainActivity.kt <<'CSEOF'
+          package com.claudestore
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+
+              private val ui = Handler(Looper.getMainLooper())
+              private lateinit var list: LinearLayout
+              private lateinit var status: TextView
+
+              private var games: List<Game> = emptyList()
+              private val busy = HashSet<String>()
+              private val progressMap = HashMap<String, Int>()
+
+              private val bg = Color.parseColor("#121212")
+              private val cardBg = Color.parseColor("#1F1F1F")
+              private val accent = Color.parseColor("#E8704A")
+              private val muted = Color.parseColor("#9A9A9A")
+
+              private fun dp(v: Int) = TypedValue.applyDimension(
+                  TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
+              ).toInt()
+
+              private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+                  setColor(color)
+                  cornerRadius = dp(radius).toFloat()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  buildUi()
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+
+                  UpdateWorker.schedule(this)
+                  Store.onChange = { ui.post { render() } }
+                  refresh()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  Store.foreground = true
+                  render()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  Store.foreground = false
+              }
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(bg)
+                      fitsSystemWindows = true
+                  }
+
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(20), dp(16), dp(12), dp(8))
+                  }
+                  val titleBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+                  titleBox.addView(TextView(this).apply {
+                      text = "Claude Store"
+                      setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+                      typeface = Typeface.DEFAULT_BOLD
+                  })
+                  status = TextView(this).apply {
+                      text = "Завантаження списку…"
+                      setTextColor(muted)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                  }
+                  titleBox.addView(status)
+                  header.addView(titleBox)
+
+                  header.addView(Button(this).apply {
+                      text = "Оновити"
+                      isAllCaps = false
+                      setTextColor(Color.WHITE)
+                      background = rounded(Color.parseColor("#333333"), 20)
+                      setOnClickListener { refresh() }
+                  })
+                  root.addView(header)
+
+                  list = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(8), dp(16), dp(24))
+                  }
+                  root.addView(
+                      ScrollView(this).apply { addView(list) },
+                      LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                  )
+                  setContentView(root)
+              }
+
+              private fun refresh() {
+                  status.text = "Оновлення списку…"
+                  thread {
+                      try {
+                          val g = Catalog.fetch()
+                          ui.post {
+                              games = g
+                              status.text = if (g.isEmpty()) "Ігор поки немає" else "Ігор: ${g.size}"
+                              render()
+                          }
+                      } catch (e: Exception) {
+                          ui.post { status.text = "Не вдалося завантажити список. Перевірте інтернет." }
+                      }
+                  }
+              }
+
+              private fun render() {
+                  list.removeAllViews()
+                  if (games.isEmpty()) {
+                      list.addView(TextView(this).apply {
+                          text = "У папці games репозиторію ${BuildConfig.GAME_REPO} ще немає APK-файлів."
+                          setTextColor(muted)
+                          setPadding(dp(4), dp(24), dp(4), 0)
+                      })
+                      return
+                  }
+                  for (g in games) list.addView(card(g))
+              }
+
+              private enum class State { NOT_INSTALLED, UPDATE, INSTALLED }
+
+              private fun stateOf(g: Game): State {
+                  val pkg = Store.pkgOf(this, g.file)
+                  if (pkg == null || !Store.isInstalled(this, pkg)) return State.NOT_INSTALLED
+                  return if (Store.installedSha(this, g.file) == g.sha) State.INSTALLED else State.UPDATE
+              }
+
+              private fun card(g: Game): View {
+                  val state = stateOf(g)
+                  val working = busy.contains(g.file)
+
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = rounded(cardBg, 16)
+                      setPadding(dp(18), dp(16), dp(18), dp(16))
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                      ).apply { topMargin = dp(10) }
+                  }
+
+                  card.addView(TextView(this).apply {
+                      text = g.name
+                      setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                      typeface = Typeface.DEFAULT_BOLD
+                  })
+
+                  val sizeText = if (g.size > 0) String.format("%.1f МБ", g.size / 1048576.0) else ""
+                  val stateText = when {
+                      working -> "Завантаження… ${progressMap[g.file] ?: 0}%"
+                      state == State.INSTALLED -> "Встановлено · актуальна версія"
+                      state == State.UPDATE -> "Є оновлення"
+                      else -> "Не встановлено"
+                  }
+                  card.addView(TextView(this).apply {
+                      text = if (sizeText.isEmpty()) stateText else "$stateText · $sizeText"
+                      setTextColor(if (state == State.UPDATE) accent else muted)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                      setPadding(0, dp(4), 0, dp(10))
+                  })
+
+                  if (working) {
+                      card.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                          max = 100
+                          this.progress = progressMap[g.file] ?: 0
+                          setPadding(0, 0, 0, dp(8))
+                      })
+                  }
+
+                  card.addView(Button(this).apply {
+                      text = when (state) {
+                          State.INSTALLED -> "Відкрити"
+                          State.UPDATE -> "Оновити"
+                          State.NOT_INSTALLED -> "Встановити"
+                      }
+                      isAllCaps = false
+                      isEnabled = !working
+                      setTextColor(Color.WHITE)
+                      background = rounded(if (state == State.INSTALLED) Color.parseColor("#333333") else accent, 22)
+                      setOnClickListener { onAction(g, state) }
+                  })
+                  return card
+              }
+
+              private fun onAction(g: Game, state: State) {
+                  if (state == State.INSTALLED) {
+                      val pkg = Store.pkgOf(this, g.file)
+                      val launch = pkg?.let { packageManager.getLaunchIntentForPackage(it) }
+                      if (launch != null) startActivity(launch)
+                      else Toast.makeText(this, "Не вдалося відкрити гру", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+
+                  if (!packageManager.canRequestPackageInstalls()) {
+                      Toast.makeText(this, "Дозвольте встановлення з цього застосунку", Toast.LENGTH_LONG).show()
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+                      )
+                      return
+                  }
+
+                  busy.add(g.file)
+                  progressMap[g.file] = 0
+                  render()
+
+                  thread {
+                      try {
+                          val apk = Store.download(this, g) { p ->
+                              if (progressMap[g.file] != p) {
+                                  progressMap[g.file] = p
+                                  ui.post { render() }
+                              }
+                          }
+                          Store.install(this, g, apk)
+                      } catch (e: Exception) {
+                          ui.post {
+                              Toast.makeText(this, "Помилка: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      } finally {
+                          ui.post {
+                              busy.remove(g.file)
+                              render()
+                          }
+                      }
+                  }
+              }
+          }
+          CSEOF
+          mkdir -p ClaudeStore/app/src/main/java/com/claudestore
+          cat > ClaudeStore/app/src/main/java/com/claudestore/Store.kt <<'CSEOF'
+          package com.claudestore
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageInstaller
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          object Store {
+              @Volatile var foreground = false
+              @Volatile var onChange: (() -> Unit)? = null
+
+              const val ACTION_INSTALL = "com.claudestore.INSTALL_RESULT"
+
+              private fun prefs(ctx: Context) =
+                  ctx.applicationContext.getSharedPreferences("store", Context.MODE_PRIVATE)
+
+              fun installedSha(ctx: Context, file: String): String? = prefs(ctx).getString("sha:$file", null)
+
+              fun pkgOf(ctx: Context, file: String): String? = prefs(ctx).getString("pkg:$file", null)
+
+              fun markInstalled(ctx: Context, file: String, sha: String) {
+                  prefs(ctx).edit().putString("sha:$file", sha).apply()
+              }
+
+              fun knownFiles(ctx: Context): Set<String>? = prefs(ctx).getStringSet("known", null)
+
+              fun saveKnown(ctx: Context, files: Set<String>) {
+                  prefs(ctx).edit().putStringSet("known", files).apply()
+              }
+
+              fun isInstalled(ctx: Context, pkg: String): Boolean = try {
+                  ctx.packageManager.getPackageInfo(pkg, 0)
+                  true
+              } catch (e: PackageManager.NameNotFoundException) {
+                  false
+              }
+
+              /** Завантажує APK у кеш. onProgress отримує 0..100. */
+              fun download(ctx: Context, g: Game, onProgress: (Int) -> Unit): File {
+                  val dir = File(ctx.cacheDir, "apk").apply { mkdirs() }
+                  val out = File(dir, g.file)
+                  val tmp = File(dir, g.file + ".part")
+                  val c = URL(g.url).openConnection() as HttpURLConnection
+                  c.connectTimeout = 15000
+                  c.readTimeout = 30000
+                  try {
+                      val total = c.contentLengthLong.takeIf { it > 0 } ?: g.size
+                      c.inputStream.use { input ->
+                          tmp.outputStream().use { output ->
+                              val buf = ByteArray(64 * 1024)
+                              var done = 0L
+                              var last = -1
+                              while (true) {
+                                  val n = input.read(buf)
+                                  if (n < 0) break
+                                  output.write(buf, 0, n)
+                                  done += n
+                                  val p = if (total > 0) (done * 100 / total).toInt() else 0
+                                  if (p != last) {
+                                      last = p
+                                      onProgress(p)
+                                  }
+                              }
+                          }
+                      }
+                  } finally {
+                      c.disconnect()
+                  }
+                  out.delete()
+                  if (!tmp.renameTo(out)) throw RuntimeException("Не вдалося зберегти файл")
+                  val pkg = ctx.packageManager.getPackageArchiveInfo(out.absolutePath, 0)?.packageName
+                  if (pkg != null) prefs(ctx).edit().putString("pkg:${g.file}", pkg).apply()
+                  return out
+              }
+
+              /** Встановлює APK через PackageInstaller. Для оновлень на Android 12+ може пройти без запиту. */
+              fun install(ctx: Context, g: Game, apk: File) {
+                  val installer = ctx.packageManager.packageInstaller
+                  val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                  }
+                  val id = installer.createSession(params)
+                  installer.openSession(id).use { session ->
+                      apk.inputStream().use { input ->
+                          session.openWrite("apk", 0, apk.length()).use { output ->
+                              input.copyTo(output)
+                              session.fsync(output)
+                          }
+                      }
+                      val intent = Intent(ctx, InstallReceiver::class.java)
+                          .setAction(ACTION_INSTALL)
+                          .putExtra("file", g.file)
+                          .putExtra("sha", g.sha)
+                          .putExtra("name", g.name)
+                      val pending = PendingIntent.getBroadcast(
+                          ctx, id, intent,
+                          PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      session.commit(pending.intentSender)
+                  }
+              }
+          }
+
+          object Notifier {
+              private const val CHANNEL = "store"
+
+              fun show(ctx: Context, id: Int, title: String, text: String, pi: PendingIntent? = null) {
+                  val nm = ctx.getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Claude Store", NotificationManager.IMPORTANCE_DEFAULT)
+                  )
+                  val b = Notification.Builder(ctx, CHANNEL)
+                      .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                      .setContentTitle(title)
+                      .setContentText(text)
+                      .setAutoCancel(true)
+                  val target = pi ?: PendingIntent.getActivity(
+                      ctx, 0, Intent(ctx, MainActivity::class.java),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  b.setContentIntent(target)
+                  nm.notify(id, b.build())
+              }
+
+              fun cancel(ctx: Context, id: Int) {
+                  ctx.getSystemService(NotificationManager::class.java).cancel(id)
+              }
+          }
+          CSEOF
+          mkdir -p ClaudeStore/app/src/main/java/com/claudestore
+          cat > ClaudeStore/app/src/main/java/com/claudestore/UpdateWorker.kt <<'CSEOF'
+          package com.claudestore
+
+          import android.content.Context
+          import androidx.work.Constraints
+          import androidx.work.ExistingPeriodicWorkPolicy
+          import androidx.work.NetworkType
+          import androidx.work.PeriodicWorkRequestBuilder
+          import androidx.work.WorkManager
+          import androidx.work.Worker
+          import androidx.work.WorkerParameters
+          import java.util.concurrent.TimeUnit
+
+          /** Фонова перевірка: нові ігри та оновлення. */
+          class UpdateWorker(private val ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+
+              override fun doWork(): Result {
+                  val games = try {
+                      Catalog.fetch()
+                  } catch (e: Exception) {
+                      return Result.retry()
+                  }
+
+                  val known = Store.knownFiles(ctx)
+                  for (g in games) {
+                      if (known != null && g.file !in known) {
+                          Notifier.show(ctx, g.file.hashCode() + 1, "Нова гра в Claude Store", g.name)
+                      }
+                      val pkg = Store.pkgOf(ctx, g.file)
+                      val installed = pkg != null && Store.isInstalled(ctx, pkg)
+                      if (installed && Store.installedSha(ctx, g.file) != g.sha) {
+                          try {
+                              val apk = Store.download(ctx, g) { }
+                              Store.install(ctx, g, apk)
+                          } catch (e: Exception) {
+                              // спробуємо наступного разу
+                          }
+                      }
+                  }
+                  Store.saveKnown(ctx, games.map { it.file }.toSet())
+                  Store.onChange?.invoke()
+                  return Result.success()
+              }
+
+              companion object {
+                  fun schedule(ctx: Context) {
+                      val req = PeriodicWorkRequestBuilder<UpdateWorker>(15, TimeUnit.MINUTES)
+                          .setConstraints(
+                              Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                          )
+                          .build()
+                      WorkManager.getInstance(ctx)
+                          .enqueueUniquePeriodicWork("updates", ExistingPeriodicWorkPolicy.KEEP, req)
+                  }
+              }
+          }
+          CSEOF
+          mkdir -p ClaudeStore/app/src/main/res/drawable
+          cat > ClaudeStore/app/src/main/res/drawable/ic_launcher.xml <<'CSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#E8704A"
+                  android:pathData="M14,0 L94,0 A14,14 0 0 1 108,14 L108,94 A14,14 0 0 1 94,108 L14,108 A14,14 0 0 1 0,94 L0,14 A14,14 0 0 1 14,0 Z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M40,30 L80,54 L40,78 Z" />
+          </vector>
+          CSEOF
+          mkdir -p ClaudeStore
+          cat > ClaudeStore/build.gradle.kts <<'CSEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          CSEOF
+          mkdir -p ClaudeStore
+          cat > ClaudeStore/gradle.properties <<'CSEOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          CSEOF
+          mkdir -p ClaudeStore
+          cat > ClaudeStore/settings.gradle.kts <<'CSEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ClaudeStore"
+          include(":app")
+          CSEOF
+          cd ClaudeStore/app
+          keytool -genkeypair -keystore store.jks -alias store -keyalg RSA -keysize 2048 -validity 36500 -storepass claudestore -keypass claudestore -dname "CN=Claude Store"
+
+      - name: Build APK
+        working-directory: ClaudeStore
+        run: gradle assembleRelease -PGAME_REPO=${{ github.repository }} --no-daemon
+
+      - name: Rename APK
+        run: cp ClaudeStore/app/build/outputs/apk/release/app-release.apk ClaudeStore.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: store-latest
+          name: Claude Store
+          files: ClaudeStore.apk
