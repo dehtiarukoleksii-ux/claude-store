@@ -127,7 +127,9 @@ jobs:
               val file: String,
               val sha: String,
               val url: String,
-              val size: Long
+              val size: Long,
+              val pkg: String = "",
+              val vc: Long = 0
           )
 
           /** Читає games.json з репозиторію (його створює GitHub Actions) — без обмежень GitHub API. */
@@ -157,7 +159,9 @@ jobs:
                                   file = file,
                                   sha = o.getString("sha"),
                                   url = raw("games/$enc"),
-                                  size = o.optLong("size", 0L)
+                                  size = o.optLong("size", 0L),
+                                  pkg = o.optString("pkg", ""),
+                                  vc = o.optLong("vc", 0L)
                               )
                           )
                       }
@@ -241,9 +245,14 @@ jobs:
           import android.app.Activity
           import android.content.Intent
           import android.content.pm.PackageManager
+          import android.content.pm.ShortcutInfo
+          import android.content.pm.ShortcutManager
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
           import android.graphics.Color
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.Icon
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
@@ -394,9 +403,11 @@ jobs:
               private enum class State { NOT_INSTALLED, UPDATE, INSTALLED }
 
               private fun stateOf(g: Game): State {
-                  val pkg = Store.pkgOf(this, g.file)
-                  if (pkg == null || !Store.isInstalled(this, pkg)) return State.NOT_INSTALLED
-                  return if (Store.installedSha(this, g.file) == g.sha) State.INSTALLED else State.UPDATE
+                  return when (Store.status(this, g)) {
+                      Store.UPDATE -> State.UPDATE
+                      Store.INSTALLED -> State.INSTALLED
+                      else -> State.NOT_INSTALLED
+                  }
               }
 
               private fun card(g: Game): View {
@@ -453,12 +464,62 @@ jobs:
                       background = rounded(if (state == State.INSTALLED) Color.parseColor("#333333") else accent, 22)
                       setOnClickListener { onAction(g, state) }
                   })
+
+                  if (state != State.NOT_INSTALLED) {
+                      card.addView(Button(this).apply {
+                          text = "На головний екран"
+                          isAllCaps = false
+                          setTextColor(Color.WHITE)
+                          background = rounded(Color.parseColor("#2A2A2A"), 22)
+                          layoutParams = LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                          ).apply { topMargin = dp(8) }
+                          setOnClickListener { pinShortcut(g) }
+                      })
+                  }
                   return card
+              }
+
+              /** Просить систему додати іконку встановленої гри на головний екран. */
+              private fun pinShortcut(g: Game) {
+                  val pkg = Store.pkgFor(this, g)
+                  val launch = pkg?.let { packageManager.getLaunchIntentForPackage(it) }
+                  if (pkg == null || launch == null) {
+                      Toast.makeText(this, "Не вдалося знайти гру на телефоні", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val sm = getSystemService(ShortcutManager::class.java)
+                  if (sm == null || !sm.isRequestPinShortcutSupported) {
+                      Toast.makeText(
+                          this,
+                          "Лаунчер не дозволяє додати іконку. Знайдіть гру в списку програм і закріпіть вручну.",
+                          Toast.LENGTH_LONG
+                      ).show()
+                      return
+                  }
+                  try {
+                      val drawable = packageManager.getApplicationIcon(pkg)
+                      val w = drawable.intrinsicWidth.coerceAtLeast(1)
+                      val h = drawable.intrinsicHeight.coerceAtLeast(1)
+                      val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                      val canvas = Canvas(bmp)
+                      drawable.setBounds(0, 0, w, h)
+                      drawable.draw(canvas)
+
+                      val info = ShortcutInfo.Builder(this, "game_$pkg")
+                          .setShortLabel(g.name)
+                          .setIcon(Icon.createWithBitmap(bmp))
+                          .setIntent(launch)
+                          .build()
+                      sm.requestPinShortcut(info, null)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Не вдалося додати іконку: ${e.message}", Toast.LENGTH_LONG).show()
+                  }
               }
 
               private fun onAction(g: Game, state: State) {
                   if (state == State.INSTALLED) {
-                      val pkg = Store.pkgOf(this, g.file)
+                      val pkg = Store.pkgFor(this, g)
                       val launch = pkg?.let { packageManager.getLaunchIntentForPackage(it) }
                       if (launch != null) startActivity(launch)
                       else Toast.makeText(this, "Не вдалося відкрити гру", Toast.LENGTH_SHORT).show()
@@ -522,6 +583,27 @@ jobs:
               @Volatile var onChange: (() -> Unit)? = null
 
               const val ACTION_INSTALL = "com.claudestore.INSTALL_RESULT"
+
+              const val NOT_INSTALLED = 0
+              const val UPDATE = 1
+              const val INSTALLED = 2
+
+              fun pkgFor(ctx: Context, g: Game): String? =
+                  if (g.pkg.isNotEmpty()) g.pkg else pkgOf(ctx, g.file)
+
+              fun status(ctx: Context, g: Game): Int {
+                  val pkg = pkgFor(ctx, g) ?: return NOT_INSTALLED
+                  val info = try {
+                      ctx.packageManager.getPackageInfo(pkg, 0)
+                  } catch (e: PackageManager.NameNotFoundException) {
+                      return NOT_INSTALLED
+                  }
+                  val tracked = installedSha(ctx, g.file)
+                  if (tracked != null) return if (tracked == g.sha) INSTALLED else UPDATE
+                  // гру встановлено не через магазин: порівнюємо версії
+                  val vc = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)
+                  return if (g.vc > 0 && vc < g.vc) UPDATE else INSTALLED
+              }
 
               private fun prefs(ctx: Context) =
                   ctx.applicationContext.getSharedPreferences("store", Context.MODE_PRIVATE)
@@ -686,9 +768,7 @@ jobs:
                       if (known != null && g.file !in known) {
                           Notifier.show(ctx, g.file.hashCode() + 1, "Нова гра в Claude Store", g.name)
                       }
-                      val pkg = Store.pkgOf(ctx, g.file)
-                      val installed = pkg != null && Store.isInstalled(ctx, pkg)
-                      if (installed && Store.installedSha(ctx, g.file) != g.sha) {
+                      if (Store.status(ctx, g) == Store.UPDATE) {
                           try {
                               val apk = Store.download(ctx, g) { }
                               Store.install(ctx, g, apk)
