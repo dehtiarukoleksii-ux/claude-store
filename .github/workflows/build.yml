@@ -25,6 +25,8 @@ jobs:
           gradle-version: '8.9'
 
       - name: Create project
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           mkdir -p ClaudeStore/app
           cat > ClaudeStore/app/build.gradle.kts <<'CSEOF'
@@ -90,7 +92,13 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
 
               <application
                   android:allowBackup="true"
@@ -844,7 +852,13 @@ jobs:
           include(":app")
           CSEOF
           cd ClaudeStore/app
-          keytool -genkeypair -keystore store.jks -alias store -keyalg RSA -keysize 2048 -validity 36500 -storepass claudestore -keypass claudestore -dname "CN=Claude Store"
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > store.jks
+            echo "Using persistent signing key"
+          else
+            echo "WARNING: no KEYSTORE_BASE64 secret, generating a temporary key"
+            keytool -genkeypair -keystore store.jks -alias store -keyalg RSA -keysize 2048 -validity 36500 -storepass claudestore -keypass claudestore -dname "CN=Claude Store"
+          fi
 
       - name: Build APK
         working-directory: ClaudeStore
